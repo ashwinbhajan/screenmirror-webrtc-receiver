@@ -6,6 +6,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const test = require('node:test');
+// Pinned (sha256) to an archived candidate build that is not in this repo.
+// Runs only when SCREENMIRROR_RECEIVER_PATH points at that build.
+if (!process.env.SCREENMIRROR_RECEIVER_PATH) {
+  test.skip('send-fault harness (needs SCREENMIRROR_RECEIVER_PATH)', () => {});
+  return;
+}
 const sourcePath = process.env.SCREENMIRROR_RECEIVER_PATH || path.resolve(__dirname, '../../../../docs/implementation/video-presets-20261017/caf-idle-observability/candidate/v2/receiver.js');
 const isolated = process.env.SCREENMIRROR_EXPECT_ISOLATED === '1';
 const source = fs.readFileSync(sourcePath, 'utf8');

@@ -158,7 +158,10 @@ test("audio delivery and first-frame diagnostics preserve independent video path
   assert.match(source, /videoBufferRanges:/);
   assert.match(source, /audioBufferRanges:/);
   assert.match(source, /playbackTelemetry\("initial_seek_requested"\)/);
-  const sender = fs.readFileSync(path.join(__dirname, "..", "..", "..", "..", "ScreenMirrorBroadcast", "CMAFBroadcastServer.swift"), "utf8");
+  // Sender check only when run inside the iOS app repository.
+  const senderPath = path.join(__dirname, "..", "..", "..", "..", "ScreenMirrorBroadcast", "CMAFBroadcastServer.swift");
+  if (!fs.existsSync(senderPath)) return;
+  const sender = fs.readFileSync(senderPath, "utf8");
   assert.match(sender, /CMAFMediaCreditLedger\.handlesControl\(object\) \|\| CMAFAudioCreditLedger\.handlesControl\(object\)/);
 });
 
@@ -555,7 +558,7 @@ for (const ending of ["normal", "normalStop", "progressWithoutPlayingEvent", "pa
   context.URL = class extends URL { static createObjectURL() { return "blob:test"; } };
   vm.runInNewContext(fs.readFileSync(receiverSourcePath, "utf8"), context);
   assert.equal(nodes["status-title"].textContent, "Ready to Cast");
-  assert.equal(nodes["status-detail"].textContent, "Open the app on your iPhone to begin.");
+  assert.equal(nodes["status-detail"].textContent, "On your iPhone, open Screen Mirror and tap Cast to TV.");
   assert.ok(classes.has("receiver-waiting"));
   now = 4; systemEvents.ready();
   now = 7; systemEvents.sender_connected({ senderId: "sender" });
@@ -612,8 +615,12 @@ for (const ending of ["normal", "normalStop", "progressWithoutPlayingEvent", "pa
   now = 1520;
   videoEvents.waiting();
   runPendingTimer();
+  // Calm stall (2026-11-25): first only a small badge over the frozen picture.
+  assert.equal(nodes["idle-screen"].hidden, true, "a short stall keeps the last picture");
+  assert.equal(nodes["stall-badge"].hidden, false, "a short stall shows the corner badge");
+  runPendingTimer();
   assert.equal(nodes["status-title"].textContent, "Reconnecting…");
-  assert.equal(nodes["status-detail"].textContent, "Keep the app open on your iPhone.");
+  assert.equal(nodes["status-detail"].textContent, "Keep Screen Mirror open on your iPhone.");
   assert.equal(nodes["idle-screen"].hidden, false);
   assert.ok(classes.has("receiver-waiting"));
   if (ending !== "progressWithoutPlayingEvent" && ending !== "pausedFrameDoesNotHide") videoEvents.playing();
@@ -638,7 +645,7 @@ for (const ending of ["normal", "normalStop", "progressWithoutPlayingEvent", "pa
   assert.equal(classes.has("receiver-waiting"), false);
   assert.equal(nodes["idle-screen"].hidden, false);
   assert.equal(nodes["status-title"].textContent, stopped ? "Casting Stopped" : "Connection Lost");
-  assert.equal(nodes["status-detail"].textContent, stopped ? "Ready when you are. Start casting again from your iPhone." : "We’re waiting for your iPhone. Check Wi‑Fi and start casting again.");
+  assert.equal(nodes["status-detail"].textContent, stopped ? "Tap Cast to TV on your iPhone to start again." : "Check that your iPhone and TV are on the same Wi‑Fi, then tap Cast to TV again.");
   assert.equal(messages.filter((value) => value.result === "receiver_stop_received").length, 1);
   assert.equal(messages.filter((value) => value.result === "receiver_idle_screen_shown").length, 1);
   assert.equal(messages.filter((value) => value.result === "receiver_casting_stopped_screen_shown").length, stopped ? 1 : 0);
@@ -784,4 +791,580 @@ test("idle after cast stops releases the Cast session back to the TV after the i
 
   runOnlyPendingIdleReturnTimer();
   assert.equal(stopCalls, 1, "after the idle window with no new cast, the Cast session must be released back to the TV");
+});
+
+test("visibility query is opt-in and strictly validated", () => {
+  const gate = receiver();
+  const q = gate.validateVisibilityQuery(JSON.stringify({ type: "receiverVisibilityQuery", protocolVersion: 2, requestId: "vis-1" }));
+  assert.equal(q.requestId, "vis-1");
+  assert.equal(gate.validateVisibilityQuery(JSON.stringify({ type: "receiverVisibilityQuery", protocolVersion: 2, requestId: "vis-1", extra: 1 })), null);
+  assert.equal(gate.validateVisibilityQuery(JSON.stringify({ type: "receiverReadyQuery", protocolVersion: 2, requestId: "vis-1" })), null);
+  // A visibility query is never mistaken for a Ready query (older senders unaffected).
+  assert.equal(gate.validateReadyQuery(JSON.stringify({ type: "receiverVisibilityQuery", protocolVersion: 2, requestId: "vis-1" })), null);
+});
+
+test("visibility resolves hidden behind another TV app and keeps Ready report unchanged", () => {
+  const gate = receiver();
+  assert.equal(gate.resolveVisibility("hidden", "VISIBLE", "NOT_STANDBY"), "hidden");
+  assert.equal(gate.resolveVisibility("visible", "NOT_VISIBLE", "UNKNOWN"), "hidden");
+  assert.equal(gate.resolveVisibility("visible", "UNKNOWN", "STANDBY"), "hidden");
+  assert.equal(gate.resolveVisibility("visible", "VISIBLE", "NOT_STANDBY"), "visible");
+  assert.equal(gate.resolveVisibility("unknown", "UNKNOWN", "UNKNOWN"), "unknown");
+  assert.deepEqual(Object.keys(gate.makeVisibilityReport("vis-1", "hidden")).sort(), ["protocolVersion", "requestId", "type", "visibility"]);
+  assert.deepEqual(Object.keys(gate.makeReadyReport("r-1")).sort(), ["protocolVersion", "receiverRevision", "receiverState", "receiverVersion", "requestId", "type"]);
+});
+
+test("no screen can be stuck: calm stall stages and idle timeouts are bounded", () => {
+  const gate = receiver();
+  assert.ok(gate.STALL_FULL_SCREEN_AFTER_MS > 0 && gate.STALL_FULL_SCREEN_AFTER_MS < gate.STALL_GIVE_UP_AFTER_MS);
+  assert.ok(gate.STALL_GIVE_UP_AFTER_MS <= 30000);
+  assert.ok(gate.CONNECTED_WITHOUT_START_MS <= 30000);
+  assert.ok(gate.NO_SENDER_RETURN_TO_HOME_MS <= 120000);
+  // A locked iPhone keeps its connection: the TV must wait, never close the app.
+  assert.ok(!gate.IDLE_RETURN_TO_HOME_STATES.includes("stalledLost"));
+  assert.equal(gate.SCREEN_COPY.stalledLost[0], "Waiting for Your iPhone");
+  assert.deepEqual(Array.from(gate.SCREEN_COPY.waitingForStart), ["Ready to Cast", "Your iPhone is connected. Tap Start Casting in the app."]);
+});
+
+test("TV screens keep the acceptance titles and add the unreachable screen", () => {
+  const gate = receiver();
+  assert.equal(gate.SCREEN_COPY.ready[0], "Ready to Cast");
+  assert.equal(gate.SCREEN_COPY.stopped[0], "Casting Stopped");
+  assert.equal(gate.SCREEN_COPY.lost[0], "Connection Lost");
+  assert.ok(gate.SCREEN_COPY.unreachable[1].includes("same Wi"));
+  assert.ok(gate.SCREEN_SHOWS_STEPS.includes("ready"));
+  assert.ok(gate.SCREEN_SHOWS_PHONE_CHIP.includes("connected"));
+  for (const [title, detail] of Object.values(gate.SCREEN_COPY)) {
+    assert.doesNotMatch(`${title} ${detail}`, /CMAF|debug|revision|fragment|namespace|transport|socket|receiver/i);
+  }
+});
+
+test("pause signal is negotiated and strictly shaped", () => {
+  const gate = receiver();
+  assert.deepEqual(Array.from(gate.MEDIA_FEATURES), ["senderPause", "mediaVisibility", "mediaReconnect", "senderAlive"]);
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  assert.match(source, /control\.type === "senderPaused" \|\| control\.type === "senderResumed"\)\s*\n\s*&& control\.protocolVersion === PROTOCOL_VERSION && Object\.keys\(control\)\.length === 2/);
+  assert.match(source, /type: "latencyCapability", mode: "requestVideoFrameCallback", features: MEDIA_FEATURES/);
+  assert.match(source, /type: "latencyCapability", mode: "playbackAckFallback", features: MEDIA_FEATURES/);
+  // Unknown controls still end the session exactly as before.
+  assert.match(source, /stop\("protocol_error"\); return;\n\s*\}/);
+});
+
+test("media-connection visibility is opt-in by the iPhone", () => {
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  assert.match(source, /control\.type === "senderFeatures" && control\.protocolVersion === PROTOCOL_VERSION\s*\n\s*&& Object\.keys\(control\)\.length === 3/);
+  assert.match(source, /type: "receiverVisibility", protocolVersion: PROTOCOL_VERSION, visibility/);
+});
+
+test("Wi-Fi grace is opt-in by the iPhone and bounded to 8 seconds", () => {
+  const gate = receiver();
+  assert.equal(gate.MEDIA_RECONNECT_GRACE_MS, 8000);
+  assert.ok(gate.MEDIA_RECONNECT_RETRY_MS > 0 && gate.MEDIA_RECONNECT_RETRY_MS < gate.MEDIA_RECONNECT_GRACE_MS);
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  // Only an iPhone that announced "reconnect" ever gets a grace window.
+  assert.match(source, /if \(control\.features\.includes\("reconnect"\)\) senderReconnect = true;/);
+  assert.match(source, /const canReconnectMedia = \(\) => senderReconnect && firstRendered && !receiverStopped/);
+  // Normal Stop marks the receiver stopped first, so it can never start a grace window.
+  assert.match(source, /clearVideoForReceiverStop\("stopped"\);\n\s*try \{ candidate\.close\(1000, "normal_stop"\); \} catch/);
+  // Giving up ends on the existing "Connection Lost" screen.
+  assert.match(source, /receiver_media_reconnect_gave_up[\s\S]{0,200}clearVideoForReceiverStop\("lost"\)/);
+  // Callbacks from a replaced connection are ignored.
+  for (const handler of ["onopen", "onmessage", "onerror", "onclose"]) {
+    assert.match(source, new RegExp(`candidate\\.${handler} = \\([^)]*\\) => \\{\\n\\s*if \\(socket !== candidate\\) return;`));
+  }
+  // A reconnect restarts the credit flows the iPhone resets per connection.
+  assert.match(source, /const finishMediaReconnect = \(\) => \{[\s\S]{0,300}emitMediaCredit = createMediaCreditEmitter\(flowGeneration, sendLatency\);[\s\S]{0,80}audioCreditSequence = 0;[\s\S]{0,80}initialAudioCredits\.reopen/);
+  assert.match(source, /const beginMediaReconnect = \(\) => \{[\s\S]{0,200}mediaReadySent = false;/);
+});
+
+test("audio initial credits can be re-sent once after a reconnect", () => {
+  const { createInitialAudioCreditDelivery } = receiver();
+  let sends = 0;
+  const delivery = createInitialAudioCreditDelivery(() => { sends += 1; return true; }, () => true);
+  delivery.ready(); delivery.authenticated();
+  assert.equal(sends, 1);
+  delivery.close();
+  delivery.reopen(true);
+  assert.equal(delivery.sent, false);
+  assert.equal(sends, 1, "nothing is sent before the new connection authenticates");
+  delivery.authenticated();
+  assert.equal(sends, 2);
+  delivery.authenticated();
+  assert.equal(sends, 2, "still exactly once per connection");
+  delivery.close(); delivery.reopen(false); delivery.authenticated();
+  assert.equal(sends, 2, "no audio buffer, no audioReady");
+});
+
+// Full TV session with a fake media connection, for Wi-Fi grace scenarios.
+async function wifiGraceSession({ optIn, features = ["reconnect"] }) {
+  const messages = []; const sources = []; const sockets = []; const buffers = []; const nodes = {}; const classes = new Set();
+  const cleanup = []; const videoEvents = {}; const timers = []; const intervals = []; let receiverListener; let nextFrame; let now = 0; const systemEvents = {};
+  const schedule = (callback, ms) => { timers.push({ callback, ms }); return timers.length; };
+  const cancel = (id) => { if (id) timers[id - 1] = null; };
+  const runTimer = (ms) => { const index = timers.findIndex((timer) => timer && timer.ms === ms); assert.ok(index >= 0, `no ${ms} ms timer`); const { callback } = timers[index]; timers[index] = null; callback(); };
+  const video = { buffered: { length: 0 }, currentTime: 0, playbackRate: 1, pause() { cleanup.push("pause"); }, load() { cleanup.push("load"); }, removeAttribute(name) { cleanup.push(name); },
+    addEventListener(name, callback) { videoEvents[name] = callback; }, requestVideoFrameCallback(callback) { nextFrame = callback; return 42; }, cancelVideoFrameCallback() {} };
+  class MediaSource {
+    static isTypeSupported() { return true; }
+    constructor() { this.listeners = {}; sources.push(this); }
+    addEventListener(name, callback) { this.listeners[name] = callback; }
+    addSourceBuffer() { const buffer = { listeners: {}, addEventListener(name, callback) { this.listeners[name] = callback; }, appendBuffer() {} }; buffers.push(buffer); return buffer; }
+  }
+  class WebSocket { constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); } send(value) { this.sent.push(JSON.parse(value)); } close() { this.readyState = 3; } }
+  const context = { ArrayBuffer, Uint8Array, DataView, TextEncoder, performance: { now: () => now }, setTimeout: schedule, clearTimeout: cancel,
+    setInterval: (callback, ms) => { intervals.push({ callback, ms }); return intervals.length; }, clearInterval(id) { if (id) intervals[id - 1] = null; }, MediaSource, WebSocket,
+    document: { readyState: "complete", getElementById: (id) => id === "probe-video" ? video : (nodes[id] ||= { classList: { add() {}, remove() {}, toggle() {} } }), body: { classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name) } } },
+    cast: { framework: { CastReceiverContext: { getInstance: () => ({ addEventListener: (name, callback) => { systemEvents[name] = callback; }, addCustomMessageListener: (_, callback) => { receiverListener = callback; }, start() {}, sendCustomMessage: (_, sender, message) => messages.push({ sender, ...message }) }) }, CastReceiverOptions: function () {}, system: { EventType: { READY: "ready", SENDER_CONNECTED: "sender_connected" }, MessageType: { JSON: "JSON" } } } } };
+  context.URL = class extends URL { static createObjectURL() { return "blob:test"; } };
+  vm.runInNewContext(fs.readFileSync(receiverSourcePath, "utf8"), context);
+  systemEvents.ready(); systemEvents.sender_connected({ senderId: "sender" });
+  sources[0].listeners.sourceopen(); await new Promise(setImmediate);
+  const endpoint = "ws://192.168.1.1:1234/" + "a".repeat(64);
+  receiverListener({ senderId: "sender", data: { type: "startMedia", protocolVersion: 2, requestId: "r", endpoint } });
+  await new Promise(setImmediate); sources[1].listeners.sourceopen();
+  sockets[0].onopen();
+  sockets[0].onmessage({ data: JSON.stringify({ type: "readyForMedia", protocolVersion: 2 }) });
+  if (optIn) sockets[0].onmessage({ data: JSON.stringify({ type: "senderFeatures", protocolVersion: 2, features }) });
+  // First picture on the TV.
+  const box = (name, payload) => { const result = Buffer.alloc(8 + payload.length); result.writeUInt32BE(result.length); result.write(name, 4); payload.copy(result, 8); return result; };
+  const mfhd = Buffer.alloc(8); mfhd.writeUInt32BE(1, 4);
+  const trun = Buffer.alloc(12); trun.writeUInt32BE(1, 4); trun.writeUInt32BE(76, 8);
+  const moof = box("moof", Buffer.concat([box("mfhd", mfhd), box("traf", Buffer.concat([box("tfdt", Buffer.alloc(8)), box("trun", trun)]))]));
+  const payload = Buffer.concat([moof, box("mdat", Buffer.from([0, 0, 0, 1, 0x65]))]);
+  const header = Buffer.alloc(14); header.write("SMC1"); header[4] = 2; header[5] = 2; header.writeUInt32BE(1, 6); header.writeUInt32BE(payload.length, 10);
+  sockets[0].onmessage({ data: Uint8Array.from(Buffer.concat([header, payload])).buffer }); buffers[1].listeners.updateend();
+  nextFrame(30, { mediaTime: 0, presentedFrames: 1 });
+  videoEvents.playing();
+  const results = () => messages.map((message) => message.result);
+  return { sockets, nodes, cleanup, results, runTimer, endpoint, intervals, setNow: (value) => { now = value; } };
+}
+
+test("Wi-Fi grace: a drop keeps the picture and the same TV reconnects", async () => {
+  const session = await wifiGraceSession({ optIn: true });
+  assert.ok(session.sockets[0].sent.some((m) => m.type === "latencyCapability" && m.features.includes("mediaReconnect")));
+  session.sockets[0].readyState = 3;
+  session.sockets[0].onerror();
+  session.sockets[0].onclose({ code: 1006, wasClean: false });
+  assert.ok(session.results().includes("receiver_media_reconnect_started"));
+  assert.ok(!session.results().includes("receiver_connection_lost_screen_shown"), "no Connection Lost during the grace");
+  assert.deepEqual(session.cleanup, [], "the last picture stays on screen");
+  assert.equal(session.nodes["stall-badge"].hidden, false, "small Reconnecting badge");
+  // First retry fails, second succeeds.
+  session.runTimer(1000);
+  assert.equal(session.sockets.length, 2);
+  assert.equal(session.sockets[1].url, session.endpoint, "same address and token");
+  session.sockets[1].onclose({ code: 1006 });
+  session.runTimer(1000);
+  assert.equal(session.sockets.length, 3);
+  session.sockets[2].onopen();
+  assert.equal(session.sockets[2].sent[0].type, "hello");
+  assert.ok(session.sockets[2].sent.some((m) => m.type === "latencyCapability" && m.features.includes("mediaReconnect")), "features announced again");
+  session.sockets[2].onmessage({ data: JSON.stringify({ type: "readyForMedia", protocolVersion: 2 }) });
+  assert.ok(session.results().includes("receiver_media_reconnected"));
+  // The give-up timer is gone, and callbacks from the old connection are ignored.
+  assert.throws(() => session.runTimer(8000));
+  session.sockets[0].onmessage({ data: JSON.stringify({ type: "normalStop", protocolVersion: 2 }) });
+  assert.ok(!session.results().includes("receiver_casting_stopped_screen_shown"));
+  // Normal Stop on the new connection still ends on "Casting Stopped".
+  session.sockets[2].onmessage({ data: JSON.stringify({ type: "normalStop", protocolVersion: 2 }) });
+  assert.equal(session.nodes["status-title"].textContent, "Casting Stopped");
+});
+
+test("Wi-Fi grace: if the iPhone does not come back in 8 s the TV shows Connection Lost", async () => {
+  const session = await wifiGraceSession({ optIn: true });
+  session.sockets[0].onclose({ code: 1006 });
+  session.runTimer(1000);
+  session.runTimer(8000);
+  assert.ok(session.results().includes("receiver_media_reconnect_gave_up"));
+  assert.equal(session.nodes["status-title"].textContent, "Connection Lost");
+  assert.ok(session.cleanup.includes("load"), "video cleared after giving up");
+  const before = session.sockets.length;
+  session.sockets[before - 1].onclose({ code: 1006 });
+  assert.equal(session.sockets.length, before, "no retries after giving up");
+});
+
+test("Wi-Fi grace: an iPhone that did not opt in gets the old behaviour", async () => {
+  const session = await wifiGraceSession({ optIn: false });
+  session.sockets[0].onclose({ code: 1006 });
+  assert.ok(!session.results().includes("receiver_media_reconnect_started"));
+  assert.equal(session.nodes["status-title"].textContent, "Connection Lost");
+  assert.equal(session.sockets.length, 1);
+});
+
+test("Wi-Fi grace: a real error after the first picture ends the cast, never reconnects", async () => {
+  const session = await wifiGraceSession({ optIn: true });
+  // An invalid binary message is a protocol error: the TV closes on purpose.
+  session.sockets[0].onmessage({ data: new Uint8Array([1, 2, 3]).buffer });
+  session.sockets[0].onclose({ code: 1005, wasClean: true });
+  assert.ok(!session.results().includes("receiver_media_reconnect_started"));
+  assert.equal(session.nodes["status-title"].textContent, "Connection Lost");
+  assert.equal(session.sockets.length, 1);
+});
+
+test("Wi-Fi grace: a pause from before the drop does not stay on screen", async () => {
+  const session = await wifiGraceSession({ optIn: true });
+  session.sockets[0].onmessage({ data: JSON.stringify({ type: "senderPaused", protocolVersion: 2 }) });
+  assert.equal(session.nodes["stall-badge-text"].textContent, "Paused on your iPhone");
+  session.sockets[0].onclose({ code: 1006 });
+  session.runTimer(1000);
+  session.sockets[1].onopen();
+  session.sockets[1].onmessage({ data: JSON.stringify({ type: "readyForMedia", protocolVersion: 2 }) });
+  assert.equal(session.nodes["stall-badge"].hidden, true, "badge cleared; the iPhone re-sends pause if still paused");
+});
+
+test("Wi-Fi grace: a stuck picture probes the connection so a dead link fails fast", async () => {
+  const session = await wifiGraceSession({ optIn: true, features: ["visibility", "reconnect"] });
+  const probe = session.intervals.find((interval) => interval && interval.ms === 3000);
+  assert.ok(probe, "probe installed for an iPhone that opted in");
+  const sent = () => session.sockets[0].sent.filter((m) => m.type === "receiverVisibility").length;
+  const before = sent();
+  session.setNow(1000); probe.callback();
+  assert.equal(sent(), before, "no probe while the picture is moving");
+  session.setNow(10000); probe.callback();
+  assert.equal(sent(), before + 1, "probe while the picture is stuck");
+});
+
+test("Wi-Fi grace: no probe for an iPhone that did not opt in", async () => {
+  const session = await wifiGraceSession({ optIn: false });
+  assert.ok(!session.intervals.some((interval) => interval && interval.ms === 3000));
+});
+
+test("TV languages: every language has every text, no technical words, app names in English", () => {
+  const gate = receiver();
+  const screens = Object.keys(gate.SCREEN_COPY);
+  const languages = Object.keys(gate.SCREEN_TRANSLATIONS);
+  assert.ok(languages.length >= 10);
+  for (const language of languages) {
+    const copy = gate.SCREEN_TRANSLATIONS[language];
+    for (const screen of screens) {
+      assert.equal(copy[screen].length, 2, `${language}.${screen}`);
+      for (const text of copy[screen]) {
+        assert.ok(text.trim().length > 0, `${language}.${screen} empty`);
+        assert.doesNotMatch(text, /CMAF|debug|revision|fragment|namespace|transport|socket|receiver/i);
+      }
+    }
+    assert.equal(copy.steps.length, 3, `${language}.steps`);
+    for (const key of ["chip", "badgeStall", "badgePaused"]) assert.ok(copy[key], `${language}.${key}`);
+    // Button names match the English-only iPhone app.
+    assert.match(copy.ready[1], /Screen Mirror/); assert.match(copy.ready[1], /Cast to TV/);
+    assert.match(copy.waitingForStart[1], /Start Casting/);
+    assert.match(copy.steps[2], /Cast to TV/);
+    assert.match(copy.lost[1], /Wi‑Fi|WLAN|wifi/);
+  }
+});
+
+test("TV languages: English acceptance titles are unchanged", () => {
+  const gate = receiver();
+  assert.equal(gate.SCREEN_COPY.ready[0], "Ready to Cast");
+  assert.equal(gate.SCREEN_COPY.stopped[0], "Casting Stopped");
+  assert.equal(gate.SCREEN_COPY.lost[0], "Connection Lost");
+  assert.equal(gate.SCREEN_TRANSLATIONS.en, undefined, "English is never overridden");
+});
+
+test("TV languages: language choice and fallback", () => {
+  const { resolveScreenLanguage } = receiver();
+  assert.equal(resolveScreenLanguage([]), "en");
+  assert.equal(resolveScreenLanguage(undefined), "en");
+  assert.equal(resolveScreenLanguage(["es-ES"]), "es");
+  assert.equal(resolveScreenLanguage(["pt_BR"]), "pt");
+  assert.equal(resolveScreenLanguage(["HI-in"]), "hi");
+  assert.equal(resolveScreenLanguage(["sw-KE", "fr-FR"]), "fr", "first supported wins");
+  assert.equal(resolveScreenLanguage(["en-GB", "de-DE"]), "en", "English before others stays English");
+  assert.equal(resolveScreenLanguage(["sw-KE", 7, null]), "en");
+});
+
+function bootScreens(languages, search = "") {
+  const nodes = {};
+  const context = { TextEncoder, URL, URLSearchParams, setTimeout: () => 1, clearTimeout() {}, location: { search },
+    navigator: { languages, language: languages[0] },
+    document: { readyState: "complete", documentElement: {}, getElementById: (id) => (nodes[id] ||= { classList: { add() {}, remove() {} } }),
+      body: { classList: { add() {}, remove() {} } } } };
+  context.globalThis = context;
+  vm.runInNewContext(fs.readFileSync(receiverSourcePath, "utf8"), context);
+  return { nodes, context };
+}
+
+test("TV languages: a Spanish TV shows Spanish screens, steps and chip", () => {
+  const { nodes, context } = bootScreens(["es-ES"]);
+  // No Google Cast in the test page, so the receiver shows its lost screen.
+  assert.equal(nodes["status-title"].textContent, "Conexión perdida");
+  assert.equal(nodes["status-step-1"].textContent, "Conecta tu iPhone a la misma red Wi‑Fi que esta TV");
+  assert.equal(nodes["phone-chip-text"].textContent, "iPhone conectado");
+  assert.equal(context.document.documentElement.lang, "es");
+});
+
+test("TV languages: an English or unsupported TV is unchanged", () => {
+  for (const languages of [["en-US"], ["sw-KE"], []]) {
+    const { nodes } = bootScreens(languages);
+    assert.equal(nodes["status-title"].textContent, "Connection Lost");
+    assert.equal((nodes["status-step-1"] || {}).textContent, undefined, "page text left as written");
+  }
+});
+
+test("TV languages: ?lang= previews a language in any browser", () => {
+  const { nodes } = bootScreens(["en-US"], "?lang=de&preview=ready");
+  assert.equal(nodes["status-title"].textContent, "Bereit zum Streamen");
+});
+
+// TV session with a fake Cast player, for photos/videos inside our TV app (P3).
+async function playerSession() {
+  const messages = []; const sources = []; const sockets = []; const nodes = {}; const classes = new Set(); const timers = [];
+  let receiverListener; let loadInterceptor; const playerEvents = {}; const systemEvents = {}; let stops = 0; let playerStateValue = "IDLE"; let contextStops = 0;
+  const video = { buffered: { length: 0 }, currentTime: 0, playbackRate: 1, pause() {}, load() {}, removeAttribute() {},
+    addEventListener() {}, requestVideoFrameCallback() { return 1; }, cancelVideoFrameCallback() {} };
+  class MediaSource {
+    static isTypeSupported() { return true; }
+    constructor() { this.listeners = {}; sources.push(this); }
+    addEventListener(name, callback) { this.listeners[name] = callback; }
+    addSourceBuffer() { return { listeners: {}, addEventListener(name, callback) { this.listeners[name] = callback; }, appendBuffer() {} }; }
+  }
+  class WebSocket { constructor() { this.readyState = 1; this.closed = null; sockets.push(this); } send() {} close(code, reason) { this.closed = { code, reason }; } }
+  const playerManager = {
+    setMessageInterceptor(type, callback) { if (type === "LOAD") loadInterceptor = callback; },
+    addEventListener(type, callback) { playerEvents[type] = callback; },
+    getPlayerState: () => playerStateValue,
+    stop() { stops += 1; }
+  };
+  const context = { ArrayBuffer, Uint8Array, DataView, TextEncoder, performance: { now: () => 0 },
+    setTimeout: (callback, ms) => { timers.push({ callback, ms }); return timers.length; }, clearTimeout(id) { if (id) timers[id - 1] = null; },
+    setInterval: () => 1, clearInterval() {}, MediaSource, WebSocket,
+    document: { readyState: "complete", getElementById: (id) => id === "probe-video" ? video : (nodes[id] ||= {}), addEventListener() {},
+      body: { classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name), toggle: (name, on) => on ? classes.add(name) : classes.delete(name) } } },
+    cast: { framework: {
+      CastReceiverContext: { getInstance: () => ({ addEventListener: (name, callback) => { const previous = systemEvents[name]; systemEvents[name] = previous ? (e) => { previous(e); callback(e); } : callback; }, addCustomMessageListener: (_, callback) => { receiverListener = callback; }, start() {}, stop() { contextStops += 1; }, getPlayerManager: () => playerManager, getSenders: () => [], sendCustomMessage: (_, sender, message) => messages.push({ sender, ...message }) }) },
+      CastReceiverOptions: function () {},
+      messages: { MessageType: { LOAD: "LOAD" } },
+      events: { EventType: { ERROR: "ERROR", REQUEST_STOP: "REQUEST_STOP" }, DetailedErrorCode: { LOAD_INTERRUPTED: 904, LOAD_FAILED: 905 } },
+      system: { EventType: { READY: "ready", SENDER_CONNECTED: "sender_connected", SENDER_DISCONNECTED: "sender_disconnected" }, MessageType: { JSON: "JSON" } } } } };
+  context.URL = class extends URL { static createObjectURL() { return "blob:test"; } };
+  vm.runInNewContext(fs.readFileSync(receiverSourcePath, "utf8"), context);
+  systemEvents.ready(); systemEvents.sender_connected({ senderId: "sender" });
+  const startMirroring = async () => {
+    sources[0].listeners.sourceopen && sources[0].listeners.sourceopen();
+    await new Promise(setImmediate);
+    receiverListener({ senderId: "sender", data: { type: "startMedia", protocolVersion: 2, requestId: "r", endpoint: "ws://192.168.1.1:1234/" + "a".repeat(64) } });
+    await new Promise(setImmediate); sources[sources.length - 1].listeners.sourceopen();
+  };
+  return { gate: context.ScreenMirrorReceiverCapabilityGate, nodes, classes, sockets, messages, timers, playerEvents, startMirroring,
+    load: (contentType) => loadInterceptor({ media: { contentId: "http://192.168.1.2/a", contentType } }),
+    stops: () => stops, setPlayerState: (value) => { playerStateValue = value; }, contextStops: () => contextStops, systemEvents };
+}
+
+test("photos and videos: a LOAD shows our player over the idle screen", async () => {
+  const s = await playerSession();
+  assert.equal(s.nodes["status-title"].textContent, "Connected");
+  const request = s.load("image/jpeg");
+  assert.equal(request.media.contentType, "image/jpeg", "the request is passed through unchanged");
+  assert.ok(s.classes.has("player-active"));
+  assert.equal(s.nodes["idle-screen"].hidden, true);
+  assert.equal(s.gate.playerActive(), true);
+  // Waiting-for-start timer no longer replaces anything on screen.
+  for (const timer of s.timers) if (timer && timer.ms === s.gate.CONNECTED_WITHOUT_START_MS) timer.callback();
+  assert.equal(s.nodes["idle-screen"].hidden, true);
+});
+
+test("photos and videos: an unplayable item shows a clear message", async () => {
+  const s = await playerSession();
+  s.load("video/mp4");
+  s.playerEvents.ERROR({});
+  assert.equal(s.gate.playerActive(), false);
+  assert.equal(s.nodes["status-title"].textContent, "Can’t Play This");
+  assert.equal(s.nodes["idle-screen"].hidden, false);
+});
+
+test("photos and videos: Stop from the iPhone returns to Ready to Cast", async () => {
+  const s = await playerSession();
+  s.load("image/jpeg");
+  s.playerEvents.REQUEST_STOP({});
+  assert.equal(s.gate.playerActive(), false);
+  assert.equal(s.nodes["status-title"].textContent, "Ready to Cast");
+});
+
+test("photos and videos: Cast to TV during a slideshow stops the player first", async () => {
+  const s = await playerSession();
+  s.load("image/jpeg");
+  await s.startMirroring();
+  assert.equal(s.stops(), 1);
+  assert.equal(s.gate.playerActive(), false);
+  assert.ok(!s.classes.has("player-active"));
+  assert.equal(s.sockets.length, 1, "mirroring starts normally");
+});
+
+test("photos and videos: a photo during a cast ends the cast cleanly first", async () => {
+  const s = await playerSession();
+  await s.startMirroring();
+  s.sockets[0].onopen();
+  s.load("image/jpeg");
+  assert.deepEqual({ ...s.sockets[0].closed }, { code: 1000, reason: "player" });
+  assert.ok(s.messages.some((m) => m.result === "receiver_mirroring_replaced_by_player"));
+  assert.equal(s.gate.playerActive(), true);
+  assert.ok(s.classes.has("player-active"));
+  assert.ok(!s.classes.has("media-active"), "mirroring video layer removed");
+});
+
+test("photos and videos: no player in the page never breaks mirroring", () => {
+  // The other harnesses have no getPlayerManager; they keep passing unchanged.
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  assert.match(source, /typeof context\.getPlayerManager !== "function"/);
+  assert.match(source, /if \(media\) \{\n\s*stopPlayerForMirroring\(\);/);
+});
+
+test("photos and videos: a slideshow item replaced while loading is not an error", async () => {
+  const s = await playerSession();
+  s.load("image/jpeg");
+  s.playerEvents.ERROR({ detailedErrorCode: 904 });
+  assert.equal(s.gate.playerActive(), true);
+  s.setPlayerState("PLAYING");
+  s.playerEvents.ERROR({ detailedErrorCode: 999 });
+  assert.equal(s.gate.playerActive(), true, "non-fatal error while playing keeps the player");
+  s.setPlayerState("IDLE");
+  s.playerEvents.ERROR({ detailedErrorCode: 905 });
+  assert.equal(s.nodes["status-title"].textContent, "Can’t Play This");
+});
+
+test("photos and videos: with no phone, a photo returns the TV home; a playing video may finish", async () => {
+  const s = await playerSession();
+  s.load("video/mp4");
+  s.setPlayerState("PLAYING");
+  s.systemEvents.sender_disconnected({ senderId: "sender" });
+  const runNoSender = () => { const index = s.timers.findIndex((t) => t && t.ms === s.gate.NO_SENDER_RETURN_TO_HOME_MS); assert.ok(index >= 0); const { callback } = s.timers[index]; s.timers[index] = null; callback(); };
+  runNoSender();
+  assert.equal(s.contextStops(), 0, "video still playing");
+  s.setPlayerState("IDLE");
+  runNoSender();
+  assert.equal(s.contextStops(), 1, "finished: back to the TV home screen");
+});
+
+test("a recovery seek that never finishes cannot freeze the picture forever", () => {
+  const gate = receiver();
+  assert.equal(gate.RECOVERY_SEEK_WATCHDOG_MS, 4000);
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  // Every place that starts a recovery seek records when it started.
+  const starts = source.match(/recoverySeekPending = true;/g) || [];
+  const stamped = source.match(/recoverySeekPending = true; recoverySeekStartedAt = performance\.now\(\);/g) || [];
+  assert.ok(starts.length >= 5);
+  assert.equal(stamped.length, starts.length);
+  // The watchdog runs on every append, before the recovery paths it unblocks.
+  assert.match(source, /releaseStuckRecoverySeek\(\);\n\s*jumpToLiveAfterResume\(\);\n\s*recoverPlaybackPosition\(\);\n\s*detectPlaybackStall\(\);/);
+  assert.match(source, /performance\.now\(\) - recoverySeekStartedAt < RECOVERY_SEEK_WATCHDOG_MS\) return;\n\s*recoverySeekPending = false;/);
+});
+
+test("after the phone comes back from another app, replies reach its new address", () => {
+  const gate = receiver();
+  const at = new Map([["old", 1], ["other", 5], ["new", 9]]);
+  // Original phone still connected: keep answering it.
+  assert.equal(gate.chooseReplySender("old", ["old", "new"], at), "old");
+  // Original gone: answer the most recently connected phone.
+  assert.equal(gate.chooseReplySender("old", ["other", "new"], at), "new");
+  // Unknown connection times: fall back to the last listed phone.
+  assert.equal(gate.chooseReplySender("old", ["a", "b"], new Map()), "b");
+  // Sender list unavailable or empty: unchanged.
+  assert.equal(gate.chooseReplySender("old", null, at), "old");
+  assert.equal(gate.chooseReplySender("old", [], at), "old");
+  // Every reply path about the cast goes through the current-address lookup.
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  assert.match(source, /context\.sendCustomMessage\(NAMESPACE, currentReplySender\(senderId\), payload\)/);
+  assert.match(source, /context\.sendCustomMessage\(NAMESPACE, currentReplySender\(event\.senderId\), \{ type: "firstRenderedFrame"/);
+});
+
+test("a silent connection after the phone's Wi-Fi drops ends on Connection Lost, not Unlock your iPhone", () => {
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  // The 30 s stall step ends as "lost" when the phone negotiated reconnecting
+  // and has also gone quiet (diagnostics 31).
+  assert.match(source, /if \(!stallEndsAsConnectionLost\(senderReconnect, lastSenderMessageAt, performance\.now\(\)\)\) return false;\n\s*sendMediaResult\(event\.senderId, request\.requestId, "receiver_stall_ended_as_connection_lost"\);[\s\S]{0,300}clearVideoForReceiverStop\("lost"\);\n\s*return true;/);
+  assert.match(source, /if \(endStallIfPhoneSilent\(\)\) return;\n\s*\/\/ Stage 3: give a clear next step/);
+  // Older phones keep the previous waiting screen.
+  assert.match(source, /showScreen\("stalledLost"\);\n\s*sendMediaResult\(event\.senderId, request\.requestId, "receiver_stall_gave_up"\);/);
+});
+
+test("the waiting screen no longer tells the person to unlock the iPhone (owner: generic message)", () => {
+  const gate = receiver();
+  assert.match(gate.SCREEN_COPY.stalledLost[1], /same Wi‑Fi/);
+  assert.doesNotMatch(gate.SCREEN_COPY.stalledLost[1], /Unlock/);
+  for (const [lang, copy] of Object.entries(gate.SCREEN_TRANSLATIONS)) {
+    assert.ok(copy.stalledLost[1].includes("Wi‑Fi") || copy.stalledLost[1].includes("wifi") || copy.stalledLost[1].includes("WLAN"), lang);
+  }
+});
+
+test("TV languages: 39 languages including Indian, East Asian and right-to-left ones", () => {
+  const gate = receiver();
+  const languages = Object.keys(gate.SCREEN_TRANSLATIONS);
+  assert.equal(languages.length + 1, 39, "38 translations plus English");
+  for (const language of ["ja", "ko", "zh", "zh-hant", "ru", "uk", "vi", "th", "ms", "fil", "sv", "da", "nb", "fi", "cs", "ro", "hu", "el",
+    "mr", "ta", "te", "bn", "gu", "kn", "ml", "ar", "ur", "he"]) assert.ok(languages.includes(language), language);
+  const { resolveScreenLanguage } = gate;
+  assert.equal(resolveScreenLanguage(["zh-TW"]), "zh-hant");
+  assert.equal(resolveScreenLanguage(["zh-Hant-HK"]), "zh-hant");
+  assert.equal(resolveScreenLanguage(["zh-CN"]), "zh");
+  assert.equal(resolveScreenLanguage(["zh-Hans"]), "zh");
+  assert.equal(resolveScreenLanguage(["no-NO"]), "nb");
+  assert.equal(resolveScreenLanguage(["tl-PH"]), "fil");
+  assert.equal(resolveScreenLanguage(["iw-IL"]), "he");
+  assert.equal(resolveScreenLanguage(["mr-IN"]), "mr");
+  assert.deepEqual([...gate.SCREEN_RTL_LANGUAGES], ["ar", "ur", "he"]);
+  // App names inside right-to-left text are isolated so the quotes stay put.
+  for (const language of gate.SCREEN_RTL_LANGUAGES) {
+    assert.match(gate.SCREEN_TRANSLATIONS[language].ready[1], /«⁨Cast to TV⁩»/, language);
+  }
+});
+
+test("media capability: opt-in question, HEVC answer, never in the ready report", () => {
+  const gate = receiver();
+  assert.ok(gate.validateMediaCapabilityQuery(JSON.stringify({ type: "receiverMediaCapabilityQuery", protocolVersion: 2, requestId: "cap_1" })));
+  assert.equal(gate.validateMediaCapabilityQuery(JSON.stringify({ type: "receiverMediaCapabilityQuery", protocolVersion: 2, requestId: "cap_1", extra: 1 })), null);
+  const all = gate.mediaCapabilities(() => true);
+  assert.deepEqual({ ...all }, { hevc: true, hevcHDR: true, hevc4K: true });
+  const sdrOnly = gate.mediaCapabilities((mime, codecs) => codecs === gate.HEVC_PROBES.hevc[1]);
+  assert.deepEqual({ ...sdrOnly }, { hevc: true, hevcHDR: false, hevc4K: false });
+  const none = gate.mediaCapabilities(() => { throw new Error("no"); });
+  assert.deepEqual({ ...none }, { hevc: false, hevcHDR: false, hevc4K: false });
+  const report = gate.makeMediaCapabilityReport("cap_1", sdrOnly);
+  assert.equal(report.type, "receiverMediaCapabilityReport");
+  // Old phones check the ready report strictly: it must not grow.
+  const ready = gate.makeReadyReport("ready_1", "idle", true);
+  assert.deepEqual(Object.keys(ready).sort(), ["audioCapabilities", "protocolVersion", "receiverRevision", "receiverState", "receiverVersion", "requestId", "type"]);
+});
+
+test("media player: video length reaches the phone; no title over the picture", () => {
+  const gate = receiver();
+  let published = null;
+  const manager = { getMediaInformation: () => ({ duration: 0 }), getDurationSec: () => 312.5, setMediaInformation: (info, broadcast) => { published = { info, broadcast }; } };
+  assert.equal(gate.publishMediaDuration(manager), true);
+  assert.equal(published.info.duration, 312.5);
+  assert.equal(published.broadcast, true);
+  assert.equal(gate.publishMediaDuration({ getMediaInformation: () => ({ duration: 40 }), getDurationSec: () => 40 }), false);
+  assert.equal(gate.publishMediaDuration({ getMediaInformation: () => ({}), getDurationSec: () => NaN }), false);
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  assert.match(source, /request\.media\.metadata = null/);
+});
+
+test("a still iPhone screen does not end casting while the phone keeps talking (diagnostics 31)", () => {
+  const gate = receiver();
+  const giveUp = gate.STALL_GIVE_UP_AFTER_MS;
+  // Picture frozen 30 s+, but sound and controls arrived a moment ago: keep casting.
+  assert.equal(gate.stallEndsAsConnectionLost(true, 100_000, 100_000 + 500), false);
+  assert.equal(gate.stallEndsAsConnectionLost(true, 100_000, 100_000 + giveUp - 1), false);
+  // Nothing at all from the phone for the give-up time: the phone is gone.
+  assert.equal(gate.stallEndsAsConnectionLost(true, 100_000, 100_000 + giveUp), true);
+  // Older phones without reconnect keep the waiting screen.
+  assert.equal(gate.stallEndsAsConnectionLost(false, 0, giveUp * 10), false);
+  assert.equal(gate.stallEndsAsConnectionLost(true, NaN, giveUp * 10), false);
+});
+
+test("every phone message counts as proof the phone is still there", () => {
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  assert.match(source, /candidate\.onmessage = \(message\) => \{\n\s*if \(socket !== candidate\) return;\n\s*lastSenderMessageAt = performance\.now\(\);/);
+  // While the phone keeps talking the TV re-checks instead of giving up for good.
+  assert.match(source, /if \(!senderReconnect\) return;[\s\S]{0,400}const watchPhoneSilence = \(\) => \{[\s\S]{0,400}if \(!endStallIfPhoneSilent\(\)\) watchPhoneSilence\(\);[\s\S]{0,120}\}, MEDIA_LIVENESS_PROBE_MS\);/);
+});
+
+test("the iPhone's still-here answer is accepted quietly and counts as phone activity (diagnostics 31)", () => {
+  const source = fs.readFileSync(receiverSourcePath, "utf8");
+  // Accepted with the exact fixed shape, before the unknown-message protocol error.
+  const accept = source.indexOf('if (control.type === "senderAlive" && control.protocolVersion === PROTOCOL_VERSION && Object.keys(control).length === 2) return;');
+  const protocolError = source.indexOf('sendReceiverDiagnostic(event, request, "receiver_error_before_disconnect_protocol_error");');
+  assert.ok(accept > 0 && protocolError > accept);
+  // The message refreshes the silence clock because every message does, first.
+  const refresh = source.indexOf("lastSenderMessageAt = performance.now();\n            if (typeof message.data === \"string\")");
+  assert.ok(refresh > 0 && refresh < accept);
 });
