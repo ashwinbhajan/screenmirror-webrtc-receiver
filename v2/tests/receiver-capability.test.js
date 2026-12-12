@@ -289,6 +289,22 @@ test("seeks only when playback has fallen behind the live buffered range", () =>
   assert.equal(gate.recoverySeekTarget(31.2, 31.035, 32.069), null);
   assert.equal(gate.recoverySeekTarget(79.18, 26.585, 29.751), 29.701);
   assert.equal(gate.recoverySeekTarget(29.864, 31.035, 31.035), null);
+  // Owner 2026-12-06: the TV shows the player's error code on "Can't Play This".
+  assert.equal(gate.mediaErrorCodeText(314, "ERROR"), "Error code 314 ERROR");
+  assert.equal(gate.mediaErrorCodeText(undefined, "<b>"), "Error code unknown");
+  // Diagnostics 42: a sound gap split the buffer; never pull the playhead back before the gap.
+  const pick = (time, ranges) => { const r = gate.recoveryRange(time, ranges); return r ? [r.start, r.end] : null; };
+  const split = [{ start: 46.347, end: 46.37 }, { start: 58.2, end: 63.4 }];
+  assert.deepEqual(pick(63.291, split), [58.2, 63.4]);
+  assert.equal(gate.recoverySeekTarget(63.291, 58.2, 63.4), null);
+  assert.deepEqual(pick(50, split), [58.2, 63.4]);
+  assert.equal(gate.recoverySeekTarget(50, 58.2, 63.4), 58.25);
+  assert.deepEqual(pick(79.18, split), [58.2, 63.4]);
+  assert.deepEqual(pick(40, split), [46.347, 46.37]);
+  // One range: same range as before the change.
+  assert.deepEqual(pick(79.18, [{ start: 26.585, end: 29.751 }]), [26.585, 29.751]);
+  assert.deepEqual(pick(29.864, [{ start: 31.035, end: 32.069 }]), [31.035, 32.069]);
+  assert.equal(gate.recoveryRange(10, []), null);
 });
 
 test("seeks near the live edge only after a stalled playhead has playable media ahead", () => {
@@ -841,7 +857,7 @@ test("TV screens keep the acceptance titles and add the unreachable screen", () 
 
 test("pause signal is negotiated and strictly shaped", () => {
   const gate = receiver();
-  assert.deepEqual(Array.from(gate.MEDIA_FEATURES), ["senderPause", "mediaVisibility", "mediaReconnect", "senderAlive"]);
+  assert.deepEqual(Array.from(gate.MEDIA_FEATURES), ["senderPause", "mediaVisibility", "mediaReconnect", "senderAlive", "micBadge"]);
   const source = fs.readFileSync(receiverSourcePath, "utf8");
   assert.match(source, /control\.type === "senderPaused" \|\| control\.type === "senderResumed"\)\s*\n\s*&& control\.protocolVersion === PROTOCOL_VERSION && Object\.keys\(control\)\.length === 2/);
   assert.match(source, /type: "latencyCapability", mode: "requestVideoFrameCallback", features: MEDIA_FEATURES/);
@@ -1147,6 +1163,7 @@ async function playerSession() {
   };
   return { gate: context.ScreenMirrorReceiverCapabilityGate, nodes, classes, sockets, messages, timers, playerEvents, startMirroring,
     load: (contentType) => loadInterceptor({ media: { contentId: "http://192.168.1.2/a", contentType } }),
+    loadRequest: (request) => loadInterceptor(request),
     stops: () => stops, setPlayerState: (value) => { playerStateValue = value; }, contextStops: () => contextStops, systemEvents };
 }
 
@@ -1335,7 +1352,8 @@ test("media player: video length reaches the phone; no title over the picture", 
   assert.equal(gate.publishMediaDuration({ getMediaInformation: () => ({ duration: 40 }), getDurationSec: () => 40 }), false);
   assert.equal(gate.publishMediaDuration({ getMediaInformation: () => ({}), getDurationSec: () => NaN }), false);
   const source = fs.readFileSync(receiverSourcePath, "utf8");
-  assert.match(source, /request\.media\.metadata = null/);
+  // Title still hidden, but with an empty metadata object instead of null (null broke live channels, 905).
+  assert.match(source, /request\.media\.metadata = typeof Generic === "function" \? new Generic\(\) : null/);
 });
 
 test("a still iPhone screen does not end casting while the phone keeps talking (diagnostics 31)", () => {
@@ -1367,4 +1385,70 @@ test("the iPhone's still-here answer is accepted quietly and counts as phone act
   // The message refreshes the silence clock because every message does, first.
   const refresh = source.indexOf("lastSenderMessageAt = performance.now();\n            if (typeof message.data === \"string\")");
   assert.ok(refresh > 0 && refresh < accept);
+});
+
+test("Microphone badge: shown while the iPhone says the mic is on, hidden when off or reconnecting", async () => {
+  const session = await wifiGraceSession({ optIn: true });
+  session.sockets[0].onmessage({ data: JSON.stringify({ type: "micStatus", protocolVersion: 2, microphone: "on" }) });
+  assert.equal(session.nodes["mic-badge"].hidden, false);
+  assert.equal(session.nodes["mic-badge-text"].textContent, "Microphone on");
+  session.sockets[0].onmessage({ data: JSON.stringify({ type: "micStatus", protocolVersion: 2, microphone: "off" }) });
+  assert.equal(session.nodes["mic-badge"].hidden, true);
+  session.sockets[0].onmessage({ data: JSON.stringify({ type: "micStatus", protocolVersion: 2, microphone: "on" }) });
+  session.sockets[0].onclose({ code: 1006 });
+  session.runTimer(1000);
+  session.sockets[1].onopen();
+  session.sockets[1].onmessage({ data: JSON.stringify({ type: "readyForMedia", protocolVersion: 2 }) });
+  assert.equal(session.nodes["mic-badge"].hidden, true, "cleared; the iPhone re-sends it on the new connection");
+});
+
+test("Microphone badge: a malformed micStatus is still a protocol error (no loosened parsing)", async () => {
+  const session = await wifiGraceSession({ optIn: true });
+  session.sockets[0].onmessage({ data: JSON.stringify({ type: "micStatus", protocolVersion: 2, microphone: "loud" }) });
+  assert.notEqual(session.nodes["mic-badge"] && session.nodes["mic-badge"].hidden, false);
+  assert.ok(session.results().includes("receiver_error_before_disconnect_protocol_error"));
+});
+
+test("Cast Playlist: a channel shows its logo and name for a few seconds", async () => {
+  const s = await playerSession();
+  s.loadRequest({ media: { contentId: "http://192.168.1.2/c.m3u8", contentType: "application/x-mpegURL",
+    customData: { castPlaylist: { title: "BBC One HD", logo: "https://example.com/bbc.png" } } } });
+  assert.equal(s.nodes["channel-card"].hidden, false);
+  assert.equal(s.nodes["channel-card-title"].textContent, "BBC One HD");
+  assert.equal(s.nodes["channel-card-logo"].src, "https://example.com/bbc.png");
+  const timer = s.timers.find((t) => t && t.ms === s.gate.CHANNEL_CARD_MS);
+  assert.ok(timer, "card fades on a timer");
+  timer.callback();
+  assert.equal(s.nodes["channel-card"].hidden, true);
+});
+
+test("Cast Playlist: Gallery and Cast Video loads show no card", async () => {
+  const s = await playerSession();
+  s.load("video/mp4");
+  assert.notEqual(s.nodes["channel-card"] && s.nodes["channel-card"].hidden, false);
+});
+
+test("Cast Playlist: a free preview is stopped by the TV itself when it runs out", async () => {
+  const s = await playerSession();
+  s.loadRequest({ media: { contentId: "http://192.168.1.2/c.m3u8", contentType: "application/x-mpegURL",
+    customData: { castPlaylist: { title: "News", previewSeconds: 120 } } } });
+  const stop = s.timers.find((t) => t && t.ms === 120000);
+  assert.ok(stop, "preview stop scheduled");
+  stop.callback();
+  assert.equal(s.stops(), 1);
+  assert.equal(s.gate.playerActive(), false);
+  assert.equal(s.nodes["status-title"].textContent, "Ready to Cast");
+});
+
+test("Cast Playlist: invalid channel data is ignored, never shown or obeyed", async () => {
+  const s = await playerSession();
+  const v = s.gate.validateChannelCard;
+  assert.equal(v(undefined), null);
+  assert.equal(v({ castPlaylist: { title: "" } }), null);
+  assert.equal(v({ castPlaylist: { title: "x".repeat(121) } }), null);
+  assert.equal(v({ castPlaylist: { title: "A", logo: "javascript:alert(1)" } }), null);
+  assert.equal(v({ castPlaylist: { title: "A", previewSeconds: 0 } }), null);
+  assert.equal(v({ castPlaylist: { title: "A", previewSeconds: 9999 } }), null);
+  assert.equal(v({ castPlaylist: { title: "A", previewSeconds: 1.5 } }), null);
+  assert.deepEqual({ ...v({ castPlaylist: { title: " A ", previewSeconds: 120 } }) }, { title: "A", logo: null, previewSeconds: 120 });
 });
